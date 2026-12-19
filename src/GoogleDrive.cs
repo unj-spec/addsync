@@ -13,6 +13,7 @@ namespace AddSync
         public string Id = "", Name = "", MimeType = "";
         public long Size;
         public string Modified = "";
+        public string Md5 = "";          // 드라이브가 알려주는 내용 지문
         public bool IsFolder { get { return MimeType == "application/vnd.google-apps.folder"; } }
     }
 
@@ -292,7 +293,7 @@ namespace AddSync
             do
             {
                 string url = ApiFiles + "?q=" + Uri.EscapeDataString(q)
-                    + "&fields=nextPageToken,files(id,name,mimeType,size,modifiedTime)"
+                    + "&fields=nextPageToken,files(id,name,mimeType,size,modifiedTime,md5Checksum)"
                     + "&pageSize=1000"
                     + (pageToken.Length > 0 ? "&pageToken=" + Uri.EscapeDataString(pageToken) : "");
 
@@ -309,6 +310,7 @@ namespace AddSync
                         f.MimeType = Json.Str(d, "mimeType", "");
                         f.Size = Json.Num(d, "size", 0);
                         f.Modified = Json.Str(d, "modifiedTime", "");
+                        f.Md5 = Json.Str(d, "md5Checksum", "");
                         list.Add(f);
                     }
                 pageToken = Json.Str(res, "nextPageToken", "");
@@ -478,7 +480,19 @@ namespace AddSync
             string rootId = EnsureFolder();
             if (rootId.Length == 0) throw new IOException("드라이브 폴더를 만들지 못했습니다.");
 
-            string[] files = Directory.GetFiles(localDir, "*", SearchOption.AllDirectories);
+            // manifest 가 가리키는 것만 올린다. 작업 폴더에 남아 있는
+            // 지난번 버전까지 올리면 드라이브에 쓰지도 않는 것이 쌓인다.
+            HashSet<string> wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string rel in Sync.BundleFiles(localDir))
+                wanted.Add(rel.Replace('\\', '/'));
+
+            List<string> want = new List<string>();
+            foreach (string rel in wanted)
+            {
+                string full = Path.Combine(localDir, rel.Replace('/', '\\'));
+                if (File.Exists(full)) want.Add(full);
+            }
+            string[] files = want.ToArray();
             string baseDir = Path.GetFullPath(localDir).TrimEnd('\\') + "\\";
 
             // 디렉터리별로 묶어 목록을 한 번만 읽는다
@@ -508,8 +522,10 @@ namespace AddSync
 
                 long size = new FileInfo(f).Length;
                 // manifest 는 항상 올린다 (크기가 같아도 내용이 바뀔 수 있다)
+                // 크기만 같고 내용이 다를 수 있으므로 드라이브의 지문까지 맞춰 본다
                 bool same = existing != null && existing.Size == size
-                            && !name.Equals(Sync.ManifestName, StringComparison.OrdinalIgnoreCase);
+                            && !name.Equals(Sync.ManifestName, StringComparison.OrdinalIgnoreCase)
+                            && (existing.Md5.Length == 0 || existing.Md5 == Md5Of(f));
                 if (same) { skipped++; }
                 else
                 {
@@ -520,7 +536,32 @@ namespace AddSync
                 if (report != null) report(null, (int)(i * 100L / Math.Max(1, files.Length)));
             }
 
-            report("드라이브에 올림 — 새로 " + sent + "개, 그대로 " + skipped + "개", 100);
+            int pruned = PruneRemote(rootId, "", wanted, report);
+
+            report("드라이브에 올림 — 새로 " + sent + "개, 그대로 " + skipped + "개"
+                   + (pruned > 0 ? ", 지난 버전 정리 " + pruned + "개" : ""), 100);
+        }
+
+        /// <summary>이번 꾸러미가 쓰지 않는 옛 파일을 드라이브에서 치운다</summary>
+        static int PruneRemote(string folderId, string prefix,
+                               HashSet<string> wanted, Reporter report)
+        {
+            int gone = 0;
+            foreach (DriveFile d in ListFolder(folderId))
+            {
+                string rel = prefix.Length > 0 ? prefix + "/" + d.Name : d.Name;
+                if (d.IsFolder) { gone += PruneRemote(d.Id, rel, wanted, report); continue; }
+                if (wanted.Contains(rel)) continue;
+
+                try
+                {
+                    DeleteFile(d.Id);
+                    gone++;
+                    if (report != null) report("  지난 버전 정리 " + rel, -1);
+                }
+                catch { }
+            }
+            return gone;
         }
 
         /// <summary>드라이브의 꾸러미를 로컬 폴더로 받는다. 크기가 같은 파일은 건너뛴다.</summary>
@@ -551,7 +592,8 @@ namespace AddSync
                 }
 
                 bool same = File.Exists(target) && new FileInfo(target).Length == d.Size
-                            && !d.Name.Equals(Sync.ManifestName, StringComparison.OrdinalIgnoreCase);
+                            && !d.Name.Equals(Sync.ManifestName, StringComparison.OrdinalIgnoreCase)
+                            && (d.Md5.Length == 0 || d.Md5 == Md5Of(target));
                 if (same) { skipped++; continue; }
 
                 report("  받는 중 " + d.Name, -1);
@@ -561,6 +603,20 @@ namespace AddSync
                 });
                 got++;
             }
+        }
+
+        /// <summary>파일 내용의 MD5 (드라이브가 쓰는 것과 같은 방식)</summary>
+        static string Md5Of(string path)
+        {
+            try
+            {
+                using (System.Security.Cryptography.MD5 md5 =
+                           System.Security.Cryptography.MD5.Create())
+                using (FileStream fs = File.OpenRead(path))
+                    return BitConverter.ToString(md5.ComputeHash(fs))
+                           .Replace("-", "").ToLowerInvariant();
+            }
+            catch { return ""; }
         }
 
         // ── HTTP 도우미 ─────────────────────────────────────────

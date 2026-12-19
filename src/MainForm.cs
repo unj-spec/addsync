@@ -465,7 +465,11 @@ namespace AddSync
             btnPrimary.Font = Theme.H2;
             btnPrimary.Size = new Size(168, 38);
             btnPrimary.Location = new Point(22, 14);
-            btnPrimary.Click += delegate { if (fileMode == 0) StartExport(); else StartInstall(); };
+            btnPrimary.Click += delegate
+            {
+                ClearSyncFlags();          // 지난번 동기화가 남긴 예약이 끼어들지 않게
+                if (fileMode == 0) StartExport(); else StartInstall();
+            };
             pnlFooter.Controls.Add(btnPrimary);
 
             btnOpenFolder = new FlatBtn();
@@ -913,7 +917,7 @@ namespace AddSync
             btnSync.Font = Theme.H2;
             btnSync.Size = new Size(176, 44);
             btnSync.Location = new Point(0, 154);
-            btnSync.Click += delegate { CloudSync(); };
+            btnSync.Click += delegate { ClearSyncFlags(); CloudSync(); };
             pnlCloud.Controls.Add(btnSync);
 
             lblSyncState = new Label();
@@ -930,14 +934,14 @@ namespace AddSync
             btnDownload.Text = "받아서 설치";
             btnDownload.Size = new Size(126, 32);
             btnDownload.Location = new Point(0, 208);
-            btnDownload.Click += delegate { CloudPullAndInstall(); };
+            btnDownload.Click += delegate { ClearSyncFlags(); CloudPullAndInstall(); };
             pnlCloud.Controls.Add(btnDownload);
 
             btnUpload = new FlatBtn();
             btnUpload.Text = "올리기";
             btnUpload.Size = new Size(104, 32);
             btnUpload.Location = new Point(134, 208);
-            btnUpload.Click += delegate { CloudExportAndUpload(); };
+            btnUpload.Click += delegate { ClearSyncFlags(); CloudExportAndUpload(); };
             pnlCloud.Controls.Add(btnUpload);
 
             btnCloudSetup = new FlatBtn();
@@ -1245,19 +1249,31 @@ namespace AddSync
             else SyncDown(remote);
         }
 
+        /// <summary>
+        /// 동기화가 세워 둔 예약을 모두 지운다.
+        /// 예약이 남은 채로 다음 작업에 끼어들면, 사용자가 파일로 내보내려 한 것이
+        /// 말없이 드라이브로 올라가 버린다.
+        /// </summary>
+        void ClearSyncFlags()
+        {
+            pendingAutoUpload = false;
+            recordAfterJob = false;
+            recordRemoteAt = null;
+        }
+
         void SyncUp()
         {
             recordAfterJob = true;
             recordRemoteAt = null;          // 내보낸 manifest 에서 읽는다
             pendingAutoUpload = true;
-            StartExport();
+            if (!StartExport()) ClearSyncFlags();
         }
 
         void SyncDown(GoogleDrive.RemoteState remote)
         {
             recordAfterJob = true;
             recordRemoteAt = remote.ExportedAt;
-            CloudPullAndInstall();
+            if (!CloudPullAndInstall()) ClearSyncFlags();
         }
 
         /// <summary>동기화가 끝난 시점을 기록해 둔다 (다음에 방향을 판단하려고)</summary>
@@ -1278,15 +1294,15 @@ namespace AddSync
         }
 
         /// <summary>로그인 → 드라이브에서 받기 → 이 PC 와우에 설치, 한 번에</summary>
-        void CloudPullAndInstall()
+        bool CloudPullAndInstall()
         {
-            if (!GoogleDrive.IsConfigured) { CloudSetup(); return; }
-            if (!CheckWow()) return;
+            if (!GoogleDrive.IsConfigured) { CloudSetup(); return false; }
+            if (!CheckWow()) return false;
 
             if (!GoogleDrive.IsSignedIn)
             {
-                CloudSignIn(delegate { CloudPullAndInstall(); });
-                return;
+                CloudSignIn(delegate { if (!CloudPullAndInstall()) ClearSyncFlags(); });
+                return true;
             }
 
             string cache = AppInfo.CloudCacheDir;
@@ -1302,7 +1318,7 @@ namespace AddSync
 
                     Manifest mi;
                     try { mi = Sync.ReadManifest(cache); }
-                    catch (Exception ex) { Info(ex.Message); return; }
+                    catch (Exception ex) { ClearSyncFlags(); Info(ex.Message); return; }
 
                     // 이 PC 에도 있는 버전만 고른다
                     List<string> names = new List<string>();
@@ -1313,6 +1329,7 @@ namespace AddSync
                     {
                         List<string> have = new List<string>();
                         foreach (string k in mi.Flavors.Keys) have.Add(VersionNames.Friendly(k));
+                        ClearSyncFlags();
                         Info("드라이브의 꾸러미에 든 버전(" + string.Join(", ", have.ToArray())
                              + ")이 이 PC에는 없습니다.");
                         return;
@@ -1321,8 +1338,9 @@ namespace AddSync
                     lstFlavors.CheckOnly(names);
                     UpdateHints();
                     SetFileMode(1);      // 파일 탭의 '설치' 쪽
-                    StartInstall();
+                    if (!StartInstall()) ClearSyncFlags();
                 });
+            return true;
         }
 
         /// <summary>이 PC 상태를 내보낸 뒤 드라이브에 올리기, 한 번에</summary>
@@ -1343,7 +1361,7 @@ namespace AddSync
             recordRemoteAt = null;
             pendingAutoUpload = true;
             SetFileMode(0);      // 파일 탭의 '내보내기' 쪽
-            StartExport();
+            if (!StartExport()) ClearSyncFlags();
         }
 
         void CloudUpload()
@@ -1887,31 +1905,45 @@ namespace AddSync
         }
 
         // ── 작업 ────────────────────────────────────────────────
-        void StartExport()
+        bool StartExport()
         {
-            if (!CheckWow()) return;
+            if (!CheckWow()) return false;
             List<Flavor> sel = CheckedFlavors();
-            if (sel.Count == 0) { Info("내보낼 버전을 왼쪽에서 선택하세요."); return; }
+            if (sel.Count == 0) { Info("내보낼 버전을 왼쪽에서 선택하세요."); return false; }
+
+            // 드라이브로 갈 때는 파일을 만들지 않으므로 저장할 파일 이름도 필요 없다
+            bool toCloud = pendingAutoUpload
+                || (chkAutoUpload != null && chkAutoUpload.Checked
+                    && GoogleDrive.IsConfigured && GoogleDrive.IsSignedIn);
 
             string bundle = fldExportDir.Value.Trim();
-            if (bundle.Length == 0) { Info("저장할 파일을 지정하세요."); return; }
+            bool asExe = false;
 
-            // 이름이 .exe 면 받는 쪽에 설치가 필요 없는 실행 파일을 만든다
-            bool asExe = bundle.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
-            if (!asExe && !bundle.EndsWith(Sync.BundleExt, StringComparison.OrdinalIgnoreCase))
-                bundle += Sync.BundleExt;
-            fldExportDir.Value = bundle;
-
-            if (asExe && Sync.HasPayload(Application.ExecutablePath))
+            if (!toCloud)
             {
-                Info("이 창은 애드온이 담긴 배달용 실행 파일입니다.\n"
-                     + "실행 파일을 새로 만들려면 설치된 AddSync 에서 하세요.");
-                return;
+                if (bundle.Length == 0) { Info("저장할 파일을 지정하세요."); return false; }
+
+                // 이름이 .exe 면 받는 쪽에 설치가 필요 없는 실행 파일을 만든다
+                asExe = bundle.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+                if (!asExe && !bundle.EndsWith(Sync.BundleExt, StringComparison.OrdinalIgnoreCase))
+                    bundle += Sync.BundleExt;
+                fldExportDir.Value = bundle;
+
+                if (asExe && Sync.HasPayload(Application.ExecutablePath))
+                {
+                    Info("이 창은 애드온이 담긴 배달용 실행 파일입니다.\n"
+                         + "실행 파일을 새로 만들려면 설치된 AddSync 에서 하세요.");
+                    return false;
+                }
+
+                try { Directory.CreateDirectory(Path.GetDirectoryName(bundle)); }
+                catch (Exception ex)
+                { Info("저장 위치를 만들 수 없습니다.\n\n" + ex.Message); return false; }
+
+                lastOutputDir = Path.GetDirectoryName(bundle);
             }
 
             string outDir = AppInfo.WorkExportDir;    // 증분을 위해 작업 폴더는 그대로 둔다
-            try { Directory.CreateDirectory(Path.GetDirectoryName(bundle)); }
-            catch (Exception ex) { Info("저장 위치를 만들 수 없습니다.\n\n" + ex.Message); return; }
 
             ExportOptions o = new ExportOptions();
             o.WowPath = fldWow.Value;
@@ -1928,21 +1960,18 @@ namespace AddSync
                 if (o.IncludeSettings) raw += WowCore.DirectorySize(f.WtfPath);
             }
 
-            // 동기화가 이미 올리기로 정해 둔 경우를 덮어쓰면 안 된다
-            pendingAutoUpload = pendingAutoUpload
-                || (chkAutoUpload != null && chkAutoUpload.Checked
-                    && GoogleDrive.IsConfigured && GoogleDrive.IsSignedIn);
-            lastOutputDir = Path.GetDirectoryName(bundle);
+            pendingAutoUpload = toCloud;
             string bundlePath = bundle;
             Log("");
-            Log("내보내기 — 원본 " + WowCore.HumanSize(raw) + " → " + bundlePath);
+            Log("내보내기 — 원본 " + WowCore.HumanSize(raw)
+                + " → " + (toCloud ? "구글 드라이브" : bundlePath));
             Status("내보내는 중…");
 
             string selfExe = Application.ExecutablePath;
             Run(delegate (Reporter rep)
                 {
                     Sync.Export(o, rep);
-                    if (pendingAutoUpload) return;   // 클라우드로 갈 때는 묶지 않는다
+                    if (toCloud) return;   // 클라우드로 갈 때는 묶지 않는다
 
                     rep("파일 하나로 묶는 중…", 0);
                     string wam = asExe
@@ -1964,15 +1993,16 @@ namespace AddSync
                   + "그 PC의 와우를 찾아 알아서 설치합니다.\n\n" + bundlePath
                 : "내보내기가 끝났습니다.\n\n이 파일을 USB·구글드라이브·OneDrive에 두고,\n"
                   + "다른 PC에서 '설치'로 가져오면 됩니다.\n\n" + bundlePath,
-                true);
+                !toCloud);
+            return true;
         }
 
-        void StartInstall()
+        bool StartInstall()
         {
-            if (!CheckWow()) return;
+            if (!CheckWow()) return false;
             Manifest mi;
             try { mi = ReadSourceManifest(); }
-            catch (Exception ex) { Info(ex.Message); return; }
+            catch (Exception ex) { Info(ex.Message); return false; }
 
             List<string> names = new List<string>();
             foreach (Flavor f in CheckedFlavors())
@@ -1985,7 +2015,7 @@ namespace AddSync
                 Info("설치할 버전이 없습니다.\n\n가져올 폴더에 들어있는 버전: "
                      + string.Join(", ", have.ToArray())
                      + "\n왼쪽 목록에서 같은 버전을 선택하세요.");
-                return;
+                return false;
             }
 
             List<string> friendly = new List<string>();
@@ -2012,7 +2042,14 @@ namespace AddSync
             Log("");
             Log("설치 — " + bundleIn + " → " + o.WowPath);
 
-            if (fromFolder) { ContinueInstall(o, mi); return; }
+            if (fromFolder) { ContinueInstall(o, mi); return true; }
+
+            long packed = 0;
+            try { packed = new FileInfo(bundleIn).Length; }
+            catch { }
+            if (packed > 0 && !EnoughSpace(unpacked, packed + SpaceMargin,
+                    "꾸러미를 풀 공간이 필요합니다."))
+                return false;
 
             // 미리보기는 꾸러미 안을 들여다봐야 하므로 먼저 푼다
             Status("파일 푸는 중…");
@@ -2022,6 +2059,7 @@ namespace AddSync
                     Sync.UnpackBundle(bundleIn, unpacked, rep);
                 },
                 null, false, delegate { ContinueInstall(o, mi); });
+            return true;
         }
 
         /// <summary>
@@ -2030,6 +2068,15 @@ namespace AddSync
         /// </summary>
         void BeginDelivery()
         {
+            // 꺼낸 꾸러미 + 푼 내용 + 설치본, 세 벌이 잠깐 같이 있는다
+            long payload = Sync.PayloadLength(Application.ExecutablePath);
+            if (payload > 0 && !EnoughSpace(AppInfo.CloudCacheDir, payload * 2 + SpaceMargin,
+                    "이 파일에 담긴 애드온을 꺼내고 푸는 데 공간이 필요합니다."))
+            {
+                Status("공간이 모자라 중단했습니다.");
+                return;
+            }
+
             tabs.Visible = false;
             SetFileMode(1);
             lblInsDesc.Text = "이 파일에 담긴 애드온과 개인 설정을 이 PC에 설치합니다.\n"
@@ -2065,13 +2112,15 @@ namespace AddSync
         {
             InstallPlan plan;
             try { plan = Sync.Preview(o, mi); }
-            catch (Exception ex) { Info("미리보기를 만들지 못했습니다.\n\n" + ex.Message); return; }
+            catch (Exception ex)
+            { ClearSyncFlags(); Info("미리보기를 만들지 못했습니다.\n\n" + ex.Message); return; }
 
             using (PreviewForm dlg = new PreviewForm(plan, o))
             {
                 try { dlg.Icon = Icon; }
                 catch { }
-                if (dlg.ShowDialog(this) != DialogResult.OK) { Status("취소했습니다."); return; }
+                if (dlg.ShowDialog(this) != DialogResult.OK)
+                { ClearSyncFlags(); Status("취소했습니다."); return; }
             }
 
             lastOutputDir = o.BackupRoot;
@@ -2080,6 +2129,31 @@ namespace AddSync
                 "설치가 끝났습니다.\n\n와우를 실행해 캐릭터 선택 화면의 'AddOns' 에서 목록을 확인하세요.",
                 false);
         }
+
+        /// <summary>
+        /// 작업할 공간이 모자라면 미리 알려 준다. 그래도 하겠다면 true.
+        /// 중간에 실패해 애드온 폴더가 반쯤 깔린 채로 남는 것보다 낫다.
+        /// </summary>
+        bool EnoughSpace(string path, long need, string what)
+        {
+            string root;
+            long free;
+            try
+            {
+                root = Path.GetPathRoot(Path.GetFullPath(path));
+                free = new DriveInfo(root).AvailableFreeSpace;
+            }
+            catch { return true; }          // 알 수 없으면 막지 않는다
+            if (free >= need) return true;
+
+            return Msg.Ask(this, "공간이 모자랍니다",
+                what + "\n\n필요한 공간: 약 " + WowCore.HumanSize(need)
+                + "\n" + root + " 남은 공간: " + WowCore.HumanSize(free)
+                + "\n\n이대로 하면 중간에 실패할 수 있습니다.",
+                "그만두기", "그래도 계속", null, MsgKind.Warning) == DialogResult.No;
+        }
+
+        const long SpaceMargin = 200L * 1024 * 1024;
 
         bool CheckWow()
         {

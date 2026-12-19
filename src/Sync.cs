@@ -450,6 +450,13 @@ namespace AddSync
             return FindPayload(exePath, out at, out len);
         }
 
+        /// <summary>품고 있는 꾸러미의 크기 (없으면 0)</summary>
+        public static long PayloadLength(string exePath)
+        {
+            long at, len;
+            return FindPayload(exePath, out at, out len) ? len : 0;
+        }
+
         static bool FindPayload(string exePath, out long at, out long len)
         {
             at = 0; len = 0;
@@ -514,18 +521,7 @@ namespace AddSync
             if (!File.Exists(Path.Combine(exportDir, ManifestName)))
                 throw new IOException("묶을 내용이 없습니다.");
 
-            // 작업 폴더에는 지난번에 내보낸 다른 버전이 남아 있을 수 있다.
-            // manifest 가 가리키는 것만 담아야 꾸러미가 쓸데없이 커지지 않는다.
-            Manifest m = ReadManifest(exportDir);
-            List<string> rels = new List<string>();
-            rels.Add(ManifestName);
-            foreach (KeyValuePair<string, FlavorPack> kv in m.Flavors)
-            {
-                FlavorPack p = kv.Value;
-                if (p.WtfZip.Length > 0) rels.Add(p.WtfZip);
-                if (p.IsLegacy && p.LegacyAddOnsZip.Length > 0) rels.Add(p.LegacyAddOnsZip);
-                foreach (AddonEntry e in p.Addons) rels.Add(e.Zip);
-            }
+            List<string> rels = BundleFiles(exportDir);
 
             Directory.CreateDirectory(Path.GetDirectoryName(destFile));
             if (File.Exists(destFile)) File.Delete(destFile);
@@ -545,6 +541,26 @@ namespace AddSync
                 }
             }
             return n;
+        }
+
+        /// <summary>
+        /// 꾸러미가 실제로 쓰는 파일만 (manifest 기준, '/' 로 구분한 상대 경로).
+        /// 작업 폴더에는 지난번에 내보낸 다른 버전이 남아 있을 수 있는데,
+        /// 그것까지 담거나 올리면 쓸데없이 커진다.
+        /// </summary>
+        public static List<string> BundleFiles(string exportDir)
+        {
+            Manifest m = ReadManifest(exportDir);
+            List<string> rels = new List<string>();
+            rels.Add(ManifestName);
+            foreach (KeyValuePair<string, FlavorPack> kv in m.Flavors)
+            {
+                FlavorPack p = kv.Value;
+                if (p.WtfZip.Length > 0) rels.Add(p.WtfZip);
+                if (p.IsLegacy && p.LegacyAddOnsZip.Length > 0) rels.Add(p.LegacyAddOnsZip);
+                foreach (AddonEntry e in p.Addons) rels.Add(e.Zip);
+            }
+            return rels;
         }
 
         /// <summary>묶음 파일을 폴더로 푼다</summary>

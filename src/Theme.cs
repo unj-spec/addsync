@@ -672,6 +672,15 @@ namespace AddSync
         const int LVS_EX_DOUBLEBUFFER = 0x00010000;
         const int LVM_GETHEADER = LVM_FIRST + 31;
 
+        /// <summary>이 칸에는 글자 대신 체크 상자를 그린다 (-1 이면 안 쓴다)</summary>
+        public int CheckColumn = -1;
+
+        /// <summary>그 줄이 체크되어 있는가</summary>
+        public Func<ListViewItem, bool> IsChecked;
+
+        /// <summary>체크 칸을 눌렀을 때</summary>
+        public Action<ListViewItem> CheckClicked;
+
         public DarkListView()
         {
             View = View.Details;
@@ -698,6 +707,27 @@ namespace AddSync
                 if (head != IntPtr.Zero) SetWindowTheme(head, "DarkMode_ItemsView", null);
             }
             catch { }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (CheckColumn >= 0 && CheckClicked != null && e.Button == MouseButtons.Left)
+            {
+                int left = 0;
+                for (int i = 0; i < CheckColumn && i < Columns.Count; i++) left += Columns[i].Width;
+                int right = left + (CheckColumn < Columns.Count ? Columns[CheckColumn].Width : 0);
+
+                if (e.X >= left && e.X < right)
+                {
+                    ListViewHitTestInfo hit = HitTest(e.Location);
+                    if (hit != null && hit.Item != null)
+                    {
+                        CheckClicked(hit.Item);
+                        return;          // 고르기로 넘어가지 않게 여기서 멈춘다
+                    }
+                }
+            }
+            base.OnMouseDown(e);
         }
 
         /// <summary>마지막 열을 남는 폭까지 늘려 머리글에 빈 칸이 생기지 않게 한다</summary>
@@ -771,6 +801,25 @@ namespace AddSync
                 for (int i = 0; i < Columns.Count && i < e.Item.SubItems.Count; i++)
                 {
                     int w = Columns[i].Width;
+                    if (i == CheckColumn)
+                    {
+                        bool on = IsChecked == null || IsChecked(e.Item);
+                        Rectangle box = new Rectangle(x + 14, e.Bounds.Y + (e.Bounds.Height - 15) / 2, 15, 15);
+                        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                        if (on)
+                        {
+                            Theme.DrawRound(e.Graphics, box, 4, Theme.Accent, Theme.Accent);
+                            using (Pen pen = new Pen(Color.White, 1.7f))
+                            {
+                                e.Graphics.DrawLine(pen, box.X + 4, box.Y + 7, box.X + 6, box.Y + 10);
+                                e.Graphics.DrawLine(pen, box.X + 6, box.Y + 10, box.X + 11, box.Y + 4);
+                            }
+                        }
+                        else Theme.DrawRound(e.Graphics, box, 4, Color.FromArgb(28, 31, 38), Theme.Line);
+                        e.Graphics.SmoothingMode = SmoothingMode.Default;
+                        x += w;
+                        continue;
+                    }
                     TextRenderer.DrawText(e.Graphics, e.Item.SubItems[i].Text,
                         cellFont != null ? cellFont(i) : Theme.Body,
                         new Rectangle(x + 10, e.Bounds.Y, w - 12, e.Bounds.Height),

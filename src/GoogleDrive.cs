@@ -401,6 +401,9 @@ namespace AddSync
             public string ExportedAt = "";
             public string SourcePC = "";
             public List<string> Flavors = new List<string>();
+
+            /// <summary>드라이브 꾸러미의 내용 전체 — 이 PC 와 무엇이 다른지 비교하는 데 쓴다</summary>
+            public Manifest Full;
         }
 
         /// <summary>manifest.json 하나만 받아 와서 드라이브 쪽 상태를 읽는다</summary>
@@ -424,6 +427,7 @@ namespace AddSync
                 DownloadFile(manifestId, Path.Combine(temp, Sync.ManifestName), null);
 
                 Manifest m = Sync.ReadManifest(temp);
+                st.Full = m;
                 st.Exists = true;
                 st.ExportedAt = m.ExportedAt;
                 st.SourcePC = m.SourcePC;

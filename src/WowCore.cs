@@ -46,6 +46,62 @@ namespace AddSync
 
         /// <summary>내용 해시까지 비교해 바뀐 애드온을 정확히 가려낸다 (느림)</summary>
         public bool DeepCheck = false;
+
+        /// <summary>보내지 않을 애드온 — 게임 버전 이름 → 폴더 이름들</summary>
+        public Picks ExcludeAddons = new Picks();
+
+        /// <summary>보내지 않을 캐릭터 — 게임 버전 이름 → "계정/서버/캐릭터"</summary>
+        public Picks ExcludeChars = new Picks();
+    }
+
+    /// <summary>게임 버전별로 이름 묶음을 담아 두는 작은 그릇</summary>
+    public class Picks
+    {
+        readonly Dictionary<string, HashSet<string>> map =
+            new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> this[string flavor]
+        {
+            get
+            {
+                HashSet<string> set;
+                if (!map.TryGetValue(flavor ?? "", out set))
+                {
+                    set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    map[flavor ?? ""] = set;
+                }
+                return set;
+            }
+        }
+
+        public bool Has(string flavor, string name)
+        {
+            HashSet<string> set;
+            return map.TryGetValue(flavor ?? "", out set) && set.Contains(name);
+        }
+
+        public int Count(string flavor)
+        {
+            HashSet<string> set;
+            return map.TryGetValue(flavor ?? "", out set) ? set.Count : 0;
+        }
+
+        /// <summary>바뀌었는지 비교할 수 있게 한 줄로 (순서 무관)</summary>
+        public string Signature(string flavor)
+        {
+            HashSet<string> set;
+            if (!map.TryGetValue(flavor ?? "", out set) || set.Count == 0) return "";
+            List<string> list = new List<string>(set);
+            list.Sort(StringComparer.OrdinalIgnoreCase);
+            return string.Join("|", list.ToArray());
+        }
+
+        public void Set(string flavor, IEnumerable<string> names)
+        {
+            HashSet<string> set = this[flavor];
+            set.Clear();
+            if (names != null) foreach (string n in names) if (n.Length > 0) set.Add(n);
+        }
     }
 
     public class InstallOptions
@@ -265,7 +321,10 @@ namespace AddSync
                             string k = m.Groups[1].Value.Trim();
                             string v = m.Groups[2].Value.Trim();
                             if (k.Equals("Title", StringComparison.OrdinalIgnoreCase) && a.Title == "")
-                                a.Title = Regex.Replace(v, @"\|c[0-9a-fA-F]{8}|\|r", "");
+                                // 색깔(|c..|r) 과 그림(|T...|t) 같은 꾸밈말은 걷어낸다
+                                a.Title = Regex.Replace(Regex.Replace(v,
+                                    @"\|T.*?\|t|\|c[0-9a-fA-F]{8}|\|r|\|n", " "),
+                                    @"\s{2,}", " ").Trim();
                             else if (k.Equals("Version", StringComparison.OrdinalIgnoreCase) && a.Version == "")
                                 a.Version = v;
                             else if (k.Equals("X-Curse-Project-ID", StringComparison.OrdinalIgnoreCase)) a.Curse = v;
@@ -303,6 +362,15 @@ namespace AddSync
         public static int CreateZip(string baseDir, string destZip, string filterConfigPath,
                                     string label, Reporter report)
         {
+            return CreateZip(baseDir, destZip, filterConfigPath, label, report, null);
+        }
+
+        /// <param name="skipRel">
+        /// 담지 않을 파일을 가려내는 함수. 폴더 안 상대 경로('/' 로 구분)를 받는다.
+        /// </param>
+        public static int CreateZip(string baseDir, string destZip, string filterConfigPath,
+                                    string label, Reporter report, Func<string, bool> skipRel)
+        {
             List<string> files = CollectFiles(baseDir);
             if (files.Count == 0) return 0;
 
@@ -310,12 +378,14 @@ namespace AddSync
             Directory.CreateDirectory(Path.GetDirectoryName(destZip));
             if (File.Exists(destZip)) File.Delete(destZip);
 
+            int skipped = 0;
             using (ZipArchive zip = ZipFile.Open(destZip, ZipArchiveMode.Create))
             {
                 for (int i = 0; i < files.Count; i++)
                 {
                     string full = Path.GetFullPath(files[i]);
                     string rel = full.Substring(baseFull.Length).Replace('\\', '/');
+                    if (skipRel != null && skipRel(rel)) { skipped++; continue; }
                     try
                     {
                         if (filterConfigPath != null && string.Equals(full,
@@ -342,7 +412,7 @@ namespace AddSync
                         report(null, (int)((i + 1) * 100L / files.Count));
                 }
             }
-            return files.Count;
+            return files.Count - skipped;
         }
 
         public static int ExtractZip(string zipPath, string destDir, string label, Reporter report)

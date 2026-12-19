@@ -41,7 +41,7 @@ namespace AddSync
         DarkListView lvBackup;
         Label lblBackupNote;
         Check chkRestoreSettings;
-        FlatBtn btnRestore, btnDeleteBackup, btnBackupFolder;
+        FlatBtn btnRestore, btnDeleteBackup, btnBackupFolder, btnTidy;
         List<BackupInfo> backups = new List<BackupInfo>();
         Panel pnlCloud;
         Label lblCloudState, lblCloudDesc, lblCloudNote;
@@ -57,6 +57,18 @@ namespace AddSync
         Field fldSearch;
         ToolTip tips = new ToolTip();
         readonly List<AddonInfo> allAddons = new List<AddonInfo>();
+
+        // 보내지 않기로 한 것들 (게임 버전별로 기억한다)
+        readonly Picks exAddons = new Picks();
+        readonly Picks exChars = new Picks();
+        readonly HashSet<string> picksLoaded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        FlatBtn btnPickAddons, btnPickChars;
+        Label lblPickNote;
+
+        // 애드온 하나하나의 용량 — "폴더경로" → 바이트
+        readonly Dictionary<string, long> addonSize = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        Thread addonSizeWorker;
+
         readonly Dictionary<string, long> sizeCache = new Dictionary<string, long>();
         Thread sizeWorker;
         bool busy;
@@ -318,7 +330,8 @@ namespace AddSync
             pnlSide.Controls.Add(lnkUpdate);
 
             lstFlavors = new VersionList();
-            lstFlavors.SelectedIndexChanged += delegate { UpdateHints(); RefreshAddons(); };
+            lstFlavors.SelectedIndexChanged += delegate
+            { UpdateHints(); RefreshAddons(); UpdatePickNote(); };
             lstFlavors.CheckChanged += delegate { UpdateHints(); };
             pnlSide.Controls.Add(lstFlavors);
 
@@ -635,10 +648,33 @@ namespace AddSync
             chkDeep.ForeColor = Theme.TextDim;
             pnlExport.Controls.Add(chkDeep);
 
+            btnPickAddons = new FlatBtn();
+            btnPickAddons.Text = "보낼 애드온 고르기";
+            btnPickAddons.Size = new Size(140, 32);
+            btnPickAddons.Location = new Point(0, 238);
+            btnPickAddons.Click += delegate { PickAddons(); };
+            pnlExport.Controls.Add(btnPickAddons);
+
+            btnPickChars = new FlatBtn();
+            btnPickChars.Text = "보낼 캐릭터 고르기";
+            btnPickChars.Size = new Size(140, 32);
+            btnPickChars.Location = new Point(148, 238);
+            btnPickChars.Click += delegate { PickChars(); };
+            pnlExport.Controls.Add(btnPickChars);
+
+            lblPickNote = new Label();
+            lblPickNote.AutoSize = false;
+            lblPickNote.Location = new Point(296, 238);
+            lblPickNote.Size = new Size(320, 32);
+            lblPickNote.Font = Theme.Small;
+            lblPickNote.ForeColor = Theme.TextDim;
+            lblPickNote.BackColor = Theme.Panel;
+            pnlExport.Controls.Add(lblPickNote);
+
             cardExport = new SummaryCard();
             cardExport.Caption = "내보낼 내용";
             cardExport.Empty = "왼쪽에서 게임 버전을 선택하세요.";
-            cardExport.Location = new Point(0, 242);
+            cardExport.Location = new Point(0, 282);
             pnlExport.Controls.Add(cardExport);
 
             pnlExport.Resize += delegate
@@ -647,6 +683,7 @@ namespace AddSync
                 lblExpDesc.Width = w;
                 btnExportDir.Location = new Point(w - 84, 104);
                 fldExportDir.Size = new Size(Math.Max(120, w - 84 - 8), 32);
+                lblPickNote.Size = new Size(Math.Max(80, w - 296), 32);
                 cardExport.Size = new Size(w, cardExport.NeededHeight);
             };
         }
@@ -770,10 +807,12 @@ namespace AddSync
             pnlAddons.Controls.Add(fldSearch);
 
             lvAddons.Location = new Point(0, 44);
-            lvAddons.Columns.Add("애드온", 240);
-            lvAddons.Columns.Add("폴더", 200);
-            lvAddons.Columns.Add("버전", 100);
-            lvAddons.Columns.Add("출처", 110);
+            lvAddons.Columns.Add("애드온", 196);
+            lvAddons.Columns.Add("폴더", 160);
+            lvAddons.Columns.Add("버전", 82);
+            lvAddons.Columns.Add("크기", 74);
+            lvAddons.Columns.Add("보냄", 52);
+            lvAddons.Columns.Add("출처", 100);
 
             lvAddons.HookDarkDraw(delegate (int i) { return i == 0 ? Theme.Text : Theme.TextDim; });
             pnlAddons.Controls.Add(lvAddons);
@@ -849,6 +888,12 @@ namespace AddSync
             };
             pnlBackup.Controls.Add(btnBackupFolder);
 
+            btnTidy = new FlatBtn();
+            btnTidy.Text = "작업 폴더 정리";
+            btnTidy.Size = new Size(118, 32);
+            btnTidy.Click += delegate { TidyWorkFolder(); };
+            pnlBackup.Controls.Add(btnTidy);
+
             pnlBackup.Resize += delegate
             {
                 int w = pnlBackup.Width, h = pnlBackup.Height;
@@ -860,6 +905,7 @@ namespace AddSync
                 btnRestore.Location = new Point(w - 104, y);
                 btnDeleteBackup.Location = new Point(w - 104 - 92, y);
                 btnBackupFolder.Location = new Point(w - 104 - 92 - 104, y);
+                btnTidy.Location = new Point(w - 104 - 92 - 104 - 126, y);
             };
         }
 
@@ -1141,7 +1187,7 @@ namespace AddSync
         void DecideSync(GoogleDrive.RemoteState remote)
         {
             List<Flavor> sel = CheckedFlavors();
-            string localSig = Sync.LocalSignature(sel, chkExpSettings.Checked);
+            string localSig = Sync.LocalSignature(sel, chkExpSettings.Checked, exAddons, exChars);
             string lastSig = settings.Get("syncLocalSig", "");
             string lastAt = settings.Get("syncRemoteAt", "");
 
@@ -1207,18 +1253,65 @@ namespace AddSync
                 return;
             }
 
-            AskDirection(up, remote, hasRemote, addons, why, kind);
+            AskDirection(up, remote, hasRemote, addons, why, kind, RemoteDiff(remote, sel));
+        }
+
+        /// <summary>
+        /// 드라이브 꾸러미와 이 PC 를 견주어 "새 애드온 3개, 업데이트 5개, 사라진 것 1개" 를 만든다.
+        /// 비교할 것이 없으면 빈 글자를 돌려준다.
+        /// </summary>
+        string RemoteDiff(GoogleDrive.RemoteState remote, List<Flavor> sel)
+        {
+            if (remote == null || !remote.Exists || remote.Full == null) return "";
+
+            int fresh = 0, changed = 0, gone = 0;
+            bool any = false;
+
+            foreach (Flavor f in sel)
+            {
+                FlavorPack pack;
+                if (!remote.Full.Flavors.TryGetValue(f.Name, out pack) || pack == null) continue;
+                any = true;
+
+                Dictionary<string, string> there =
+                    new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (AddonEntry e in pack.Addons) there[e.Folder] = e.Version ?? "";
+
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (AddonInfo a in WowCore.GetAddons(f.AddOnsPath))
+                {
+                    if (exAddons.Has(f.Name, a.Folder)) continue;   // 안 보내는 것은 셈에서 뺀다
+                    seen.Add(a.Folder);
+
+                    string ver;
+                    if (!there.TryGetValue(a.Folder, out ver)) fresh++;
+                    else if (ver.Length > 0 && a.Version.Length > 0 && ver != a.Version) changed++;
+                }
+
+                foreach (string folder in there.Keys)
+                    if (!seen.Contains(folder)) gone++;
+            }
+
+            if (!any) return "";
+
+            List<string> parts = new List<string>();
+            if (fresh > 0) parts.Add("이 PC 에만 " + fresh + "개");
+            if (changed > 0) parts.Add("버전 다름 " + changed + "개");
+            if (gone > 0) parts.Add("드라이브에만 " + gone + "개");
+            return parts.Count == 0 ? "애드온 목록은 같음" : string.Join(" · ", parts.ToArray());
         }
 
         /// <summary>올리는지 받는지 반드시 확인받는다. 권하는 쪽이 첫 단추.</summary>
         void AskDirection(bool up, GoogleDrive.RemoteState remote, bool hasRemote,
-                          int addons, string why, MsgKind kind)
+                          int addons, string why, MsgKind kind, string diff)
         {
             string body = why + "\n\n"
                 + "드라이브 — " + (hasRemote
                         ? remote.SourcePC + " 에서 " + Pretty(remote.ExportedAt)
                         : "비어 있음")
-                + "\n이 PC — 애드온 " + addons + "개\n\n"
+                + "\n이 PC — 애드온 " + addons + "개\n"
+                + (diff.Length > 0 ? "다른 점 — " + diff + "\n" : "")
+                + "\n"
                 + "올리기 = 이 PC → 드라이브 (드라이브 것이 덮어써집니다)\n"
                 + "받기 = 드라이브 → 이 PC (이 PC 애드온과 설정이 덮어써집니다)";
 
@@ -1287,7 +1380,7 @@ namespace AddSync
             }
             settings.Set("syncRemoteAt", remoteAt);
             settings.Set("syncLocalSig",
-                Sync.LocalSignature(CheckedFlavors(), chkExpSettings.Checked));
+                Sync.LocalSignature(CheckedFlavors(), chkExpSettings.Checked, exAddons, exChars));
             settings.Set("bundleRule", BundleRule.ToString());
             settings.Save();
             RefreshCloud();
@@ -1601,10 +1694,15 @@ namespace AddSync
         {
             lstFlavors.ClearItems();
             foreach (Flavor f in WowCore.GetFlavors(fldWow.Value))
+            {
+                LoadPicks(f.Name);
                 lstFlavors.AddFlavor(f, f.AddOnCount > 0);
+            }
             if (lstFlavors.Items.Count > 0) lstFlavors.SelectedIndex = 0;
+            UpdatePickNote();
             UpdateHints();
             RefreshAddons();
+            StartAddonSizeScan();
             if (tab == 1) ShowManifest();
         }
 
@@ -1617,6 +1715,253 @@ namespace AddSync
             allAddons.Clear();
             if (f != null) allAddons.AddRange(WowCore.GetAddons(f.AddOnsPath));
             ApplyAddonFilter();
+            StartAddonSizeScan();
+        }
+
+        /// <summary>애드온 하나하나의 용량을 뒤에서 재 둔다 (목록과 고르기 창에 쓴다)</summary>
+        void StartAddonSizeScan()
+        {
+            if (addonSizeWorker != null && addonSizeWorker.IsAlive) return;
+
+            List<string> todo = new List<string>();
+            foreach (object o in lstFlavors.Items)
+            {
+                Flavor f = o as Flavor;
+                if (f == null) continue;
+                foreach (string d in SafeDirs(f.AddOnsPath))
+                    if (!addonSize.ContainsKey(d)) todo.Add(d);
+            }
+            if (todo.Count == 0) return;
+
+            addonSizeWorker = new Thread(delegate ()
+            {
+                Dictionary<string, long> got = new Dictionary<string, long>();
+                foreach (string d in todo)
+                {
+                    try { got[d] = WowCore.DirectorySize(d); }
+                    catch { got[d] = 0; }
+                }
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        foreach (KeyValuePair<string, long> kv in got) addonSize[kv.Key] = kv.Value;
+                        if (pnlAddons != null && pnlAddons.Visible) ApplyAddonFilter();
+                        UpdatePickNote();
+                        UpdateExportSummary();
+                    });
+                }
+                catch { }
+            });
+            addonSizeWorker.IsBackground = true;
+            addonSizeWorker.Start();
+        }
+
+        // ── 무엇을 보낼지 고르기 ────────────────────────────────
+        /// <summary>고르기는 왼쪽에서 지금 보고 있는 게임 버전에 적용된다</summary>
+        Flavor PickTarget()
+        {
+            Flavor f = lstFlavors.SelectedItem as Flavor;
+            if (f != null) return f;
+            List<Flavor> sel = CheckedFlavors();
+            return sel.Count > 0 ? sel[0] : null;
+        }
+
+        void LoadPicks(string flavor)
+        {
+            if (flavor == null || picksLoaded.Contains(flavor)) return;
+            picksLoaded.Add(flavor);
+            exAddons.Set(flavor, settings.Get("exAddons_" + flavor, "").Split('|'));
+            exChars.Set(flavor, settings.Get("exChars_" + flavor, "").Split('|'));
+        }
+
+        void SavePicks(string flavor)
+        {
+            settings.Set("exAddons_" + flavor, exAddons.Signature(flavor));
+            settings.Set("exChars_" + flavor, exChars.Signature(flavor));
+            settings.Save();
+        }
+
+        void PickAddons()
+        {
+            Flavor f = PickTarget();
+            if (f == null) { Info("왼쪽에서 게임 버전을 먼저 고르세요."); return; }
+            if (!Directory.Exists(f.AddOnsPath)) { Info("이 버전에는 애드온 폴더가 없습니다."); return; }
+
+            List<AddonInfo> infos = WowCore.GetAddons(f.AddOnsPath);
+            Dictionary<string, string> title = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (AddonInfo a in infos) title[a.Folder] = a.Title;
+
+            List<PickItem> items = new List<PickItem>();
+            string[] dirs = Directory.GetDirectories(f.AddOnsPath);
+            List<string> sorted = new List<string>(dirs);
+            sorted.Sort(delegate (string a, string b)
+            {
+                long sa, sb;
+                addonSize.TryGetValue(a, out sa);
+                addonSize.TryGetValue(b, out sb);
+                if (sa != sb) return sb.CompareTo(sa);            // 큰 것부터
+                return string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            });
+
+            foreach (string d in sorted)
+            {
+                string folder = Path.GetFileName(d);
+                long bytes;
+                PickItem p = new PickItem();
+                p.Key = folder;
+                p.Name = title.ContainsKey(folder) && title[folder] != folder
+                       ? title[folder] + "  (" + folder + ")" : folder;
+                p.Detail = addonSize.TryGetValue(d, out bytes) ? WowCore.HumanSize(bytes) : "";
+                p.Checked = !exAddons.Has(f.Name, folder);
+                items.Add(p);
+            }
+
+            using (PickForm dlg = new PickForm(
+                VersionList.FlavorName(f.Name) + " — 보낼 애드온 고르기",
+                "체크를 풀면 꾸러미에 담지 않습니다. 음성팩처럼 큰 것을 빼면 꾸러미가 크게 작아집니다.\n"
+                + "뺀 것은 이 PC 에서 지워지지 않습니다.", items))
+            {
+                try { dlg.Icon = Icon; }
+                catch { }
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                exAddons.Set(f.Name, dlg.Unchecked);
+            }
+
+            SavePicks(f.Name);
+            ApplyAddonFilter();
+            UpdatePickNote();
+            UpdateHints();
+        }
+
+        void PickChars()
+        {
+            Flavor f = PickTarget();
+            if (f == null) { Info("왼쪽에서 게임 버전을 먼저 고르세요."); return; }
+
+            List<string> chars = Sync.CharactersOnDisk(f.WtfPath);
+            if (chars.Count == 0)
+            {
+                Info("이 버전의 WTF 폴더에서 캐릭터를 찾지 못했습니다.\n\n"
+                     + "와우를 한 번 실행해 캐릭터로 접속한 적이 있어야 생깁니다.");
+                return;
+            }
+
+            List<PickItem> items = new List<PickItem>();
+            foreach (string c in chars)
+            {
+                string[] part = c.Split('/');
+                PickItem p = new PickItem();
+                p.Key = c;
+                p.Name = part.Length >= 3 ? part[2] + "  —  " + part[1] : c;
+                p.Detail = WowCore.HumanSize(Sync.CharacterSize(f.WtfPath, c));
+                p.Checked = !exChars.Has(f.Name, c);
+                items.Add(p);
+            }
+
+            using (PickForm dlg = new PickForm(
+                VersionList.FlavorName(f.Name) + " — 보낼 캐릭터 고르기",
+                "체크를 푼 캐릭터의 설정은 꾸러미에 담지 않습니다.\n"
+                + "계정 전체에 걸린 설정(키바인드·애드온 프로필 등)은 그대로 담깁니다.", items))
+            {
+                try { dlg.Icon = Icon; }
+                catch { }
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                exChars.Set(f.Name, dlg.Unchecked);
+            }
+
+            SavePicks(f.Name);
+            UpdatePickNote();
+        }
+
+        /// <summary>
+        /// 작업 폴더에서 지금 꾸러미가 쓰지 않는 파일을 치운다.
+        /// 내보내다 중간에 멈추면 만들어 둔 zip 만 남아 몇 GB 씩 쌓이기도 한다.
+        /// </summary>
+        void TidyWorkFolder()
+        {
+            string work = AppInfo.WorkExportDir;
+            long bytes;
+            List<string> orphans;
+            try { orphans = Sync.Orphans(work, out bytes); }
+            catch (Exception ex) { Info("작업 폴더를 살펴보지 못했습니다.\n\n" + ex.Message); return; }
+
+            if (orphans.Count == 0)
+            {
+                Info("치울 것이 없습니다.\n\n작업 폴더에 지금 꾸러미가 쓰는 파일만 있습니다.\n\n" + work);
+                return;
+            }
+
+            List<string> names = new List<string>();
+            for (int i = 0; i < orphans.Count && i < 6; i++)
+                names.Add("· " + Path.GetFileName(orphans[i]));
+            if (orphans.Count > names.Count) names.Add("· 그 밖에 " + (orphans.Count - names.Count) + "개");
+
+            if (Msg.Ask(this, "작업 폴더 정리",
+                    "지금 꾸러미가 쓰지 않는 파일이 " + orphans.Count + "개 있습니다 — "
+                    + WowCore.HumanSize(bytes) + "\n\n"
+                    + string.Join("\n", names.ToArray())
+                    + "\n\n이 파일들은 와우가 아니라 AddSync 작업 폴더의 것입니다.\n"
+                    + "지워도 애드온과 설정에는 아무 일도 없습니다.",
+                    "지우기", "그만두기", null, MsgKind.Question) != DialogResult.Yes)
+                return;
+
+            int gone = 0;
+            long freed = 0;
+            foreach (string f in orphans)
+            {
+                try
+                {
+                    long n = new FileInfo(f).Length;
+                    File.Delete(f);
+                    gone++; freed += n;
+                }
+                catch { }
+            }
+
+            Log("작업 폴더 정리 — " + gone + "개, " + WowCore.HumanSize(freed));
+            Status("작업 폴더를 정리했습니다.");
+            Info("정리했습니다.\n\n" + gone + "개를 지워 " + WowCore.HumanSize(freed) + " 를 비웠습니다."
+                 + (gone < orphans.Count
+                    ? "\n\n" + (orphans.Count - gone) + "개는 지우지 못했습니다 (다른 프로그램이 쓰는 중일 수 있습니다)."
+                    : ""));
+        }
+
+        void UpdatePickNote()
+        {
+            if (lblPickNote == null) return;
+            Flavor f = PickTarget();
+            if (f == null) { lblPickNote.Text = ""; return; }
+
+            int a = exAddons.Count(f.Name), c = exChars.Count(f.Name);
+            if (a == 0 && c == 0)
+            {
+                lblPickNote.Text = VersionList.FlavorName(f.Name) + " — 전부 보냅니다.";
+                lblPickNote.ForeColor = Theme.TextDim;
+                return;
+            }
+
+            long saved = 0;
+            foreach (string d in SafeDirs(f.AddOnsPath))
+            {
+                long bytes;
+                if (exAddons.Has(f.Name, Path.GetFileName(d))
+                    && addonSize.TryGetValue(d, out bytes)) saved += bytes;
+            }
+
+            List<string> parts = new List<string>();
+            if (a > 0) parts.Add("애드온 " + a + "개");
+            if (c > 0) parts.Add("캐릭터 " + c + "명");
+            lblPickNote.Text = VersionList.FlavorName(f.Name) + " — "
+                + string.Join(", ", parts.ToArray()) + " 뺌"
+                + (saved > 0 ? "  (" + WowCore.HumanSize(saved) + " 절약)" : "");
+            lblPickNote.ForeColor = Theme.Ok;
+        }
+
+        static string[] SafeDirs(string path)
+        {
+            try { return Directory.Exists(path) ? Directory.GetDirectories(path) : new string[0]; }
+            catch { return new string[0]; }
         }
 
         void UpdateHints()
@@ -1630,7 +1975,13 @@ namespace AddSync
 
             if (tab != 0) lblHint.Text = "";
             else if (sel.Count == 0) lblHint.Text = "왼쪽에서 게임 버전을 하나 이상 선택하세요.";
-            else if (fileMode == 0) lblHint.Text = "선택한 " + sel.Count + "개 버전, 애드온 " + addons + "개를 파일 하나로 묶습니다.";
+            else if (fileMode == 0)
+            {
+                int left = 0;
+                foreach (Flavor f in sel) left += exAddons.Count(f.Name);
+                lblHint.Text = "선택한 " + sel.Count + "개 버전, 애드온 " + Math.Max(0, addons - left)
+                             + "개를 파일 하나로 묶습니다." + (left > 0 ? "  (" + left + "개 뺌)" : "");
+            }
             else lblHint.Text = "선택한 " + sel.Count + "개 버전에 설치합니다.";
 
             btnPrimary.Enabled = sel.Count > 0;
@@ -1657,8 +2008,30 @@ namespace AddSync
                 }
                 else { size = "계산 중…"; pending = true; }
 
+                // 빼기로 한 애드온은 용량에서도 빼야 보이는 숫자가 맞다
+                int left = exAddons.Count(f.Name);
+                if (left > 0 && bytes > 0)
+                {
+                    long off = 0;
+                    bool allKnown = true;
+                    foreach (string d in SafeDirs(f.AddOnsPath))
+                    {
+                        if (!exAddons.Has(f.Name, Path.GetFileName(d))) continue;
+                        long n;
+                        if (addonSize.TryGetValue(d, out n)) off += n;
+                        else allKnown = false;
+                    }
+                    if (allKnown && off > 0)
+                    {
+                        bytes -= off; total -= off;
+                        size = WowCore.HumanSize(bytes);
+                    }
+                }
+
                 cardExport.Rows.Add(new string[] {
-                    VersionList.FlavorName(f.Name), "애드온 " + f.AddOnCount + "개", size });
+                    VersionList.FlavorName(f.Name),
+                    "애드온 " + Math.Max(0, f.AddOnCount - left) + "개",
+                    size });
             }
 
             cardExport.FootLeft = sel.Count > 0 ? "원본 합계" : "";
@@ -1845,9 +2218,19 @@ namespace AddSync
                 string src = a.Curse != "" ? "CurseForge"
                            : a.Wago != "" ? "Wago"
                            : a.WowI != "" ? "WoWInterface" : "";
+
+                Flavor cur = lstFlavors.SelectedItem as Flavor;
+                string flavor = cur != null ? cur.Name : "";
+                long bytes;
+                string size = cur != null
+                    && addonSize.TryGetValue(Path.Combine(cur.AddOnsPath, a.Folder), out bytes)
+                    ? WowCore.HumanSize(bytes) : "…";
+
                 ListViewItem it = new ListViewItem(a.Title);
                 it.SubItems.Add(a.Folder);
                 it.SubItems.Add(a.Version);
+                it.SubItems.Add(size);
+                it.SubItems.Add(exAddons.Has(flavor, a.Folder) ? "뺌" : "보냄");
                 it.SubItems.Add(src);
                 lvAddons.Items.Add(it);
             }
@@ -1952,11 +2335,18 @@ namespace AddSync
             o.IncludeSettings = chkExpSettings.Checked;
             o.IncludeGraphicsConfig = chkExpSettings.Checked && chkExpGraphics.Checked;
             o.DeepCheck = chkDeep.Checked;
+            o.ExcludeAddons = exAddons;
+            o.ExcludeChars = exChars;
 
             long raw = 0;
             foreach (Flavor f in sel)
             {
-                raw += WowCore.DirectorySize(f.AddOnsPath);
+                foreach (string d in SafeDirs(f.AddOnsPath))
+                {
+                    if (exAddons.Has(f.Name, Path.GetFileName(d))) continue;
+                    long bytes;
+                    raw += addonSize.TryGetValue(d, out bytes) ? bytes : WowCore.DirectorySize(d);
+                }
                 if (o.IncludeSettings) raw += WowCore.DirectorySize(f.WtfPath);
             }
 

@@ -33,6 +33,10 @@ namespace AddSync
         public int WtfFiles;
         public long WtfBytes, WtfStamp;
         public bool GraphicsIncluded;
+
+        /// <summary>이 꾸러미를 만들 때 뺀 캐릭터들 (바뀌었는지 비교하려고 적어 둔다)</summary>
+        public string CharsExcluded = "";
+
         public List<AddonEntry> Addons = new List<AddonEntry>();
 
         /// <summary>schema 1 로 만든 꾸러미는 애드온이 zip 하나에 들어 있다</summary>
@@ -111,17 +115,36 @@ namespace AddSync
         /// </summary>
         public static string LocalSignature(List<Flavor> flavors, bool includeSettings)
         {
+            return LocalSignature(flavors, includeSettings, null, null);
+        }
+
+        /// <param name="exAddons">보내지 않는 애드온은 지문에서도 빼야 한다.
+        /// 안 그러면 안 보내는 것이 바뀌어도 "이 PC 가 바뀜" 으로 잡힌다.</param>
+        public static string LocalSignature(List<Flavor> flavors, bool includeSettings,
+                                            Picks exAddons, Picks exChars)
+        {
             StringBuilder b = new StringBuilder();
             foreach (Flavor f in flavors)
             {
-                int n; long by, st;
-                Fingerprint(f.AddOnsPath, out n, out by, out st);
-                b.Append(f.Name).Append(':').Append(n).Append('/').Append(by).Append('/').Append(st);
+                int tn = 0; long tby = 0, tst = 0;
+                if (Directory.Exists(f.AddOnsPath))
+                    foreach (string d in Directory.GetDirectories(f.AddOnsPath))
+                    {
+                        if (exAddons != null && exAddons.Has(f.Name, Path.GetFileName(d))) continue;
+                        int n; long by, st;
+                        Fingerprint(d, out n, out by, out st);
+                        tn += n; tby += by; if (st > tst) tst = st;
+                    }
+                b.Append(f.Name).Append(':').Append(tn).Append('/').Append(tby).Append('/').Append(tst);
+
                 if (includeSettings)
                 {
+                    int n; long by, st;
                     Fingerprint(f.WtfPath, out n, out by, out st);
                     b.Append("|w").Append(n).Append('/').Append(by).Append('/').Append(st);
                 }
+                if (exAddons != null) b.Append("|x").Append(exAddons.Count(f.Name));
+                if (exChars != null) b.Append("|c").Append(exChars.Count(f.Name));
                 b.Append(';');
             }
             return b.ToString();
@@ -195,9 +218,13 @@ namespace AddSync
                 foreach (AddonInfo a in infos) infoMap[a.Folder] = a;
 
                 int reused = 0, rebuilt = 0;
+                int left = 0;
                 for (int i = 0; i < dirs.Length; i++)
                 {
                     string folder = Path.GetFileName(dirs[i]);
+                    if (o.ExcludeAddons != null && o.ExcludeAddons.Has(f.Name, folder))
+                    { left++; continue; }
+
                     AddonEntry e = new AddonEntry();
                     e.Folder = folder;
                     e.Zip = f.Name + "/addons/" + folder + ".zip";
@@ -249,7 +276,8 @@ namespace AddSync
 
                 report("  애드온 " + pack.Addons.Count + "개 — 새로 " + rebuilt
                        + "개, 그대로 " + reused + "개"
-                       + (removed > 0 ? ", 삭제 " + removed + "개" : ""), 100);
+                       + (removed > 0 ? ", 삭제 " + removed + "개" : "")
+                       + (left > 0 ? ", 뺀 것 " + left + "개" : ""), 100);
 
                 // ── 설정 ────────────────────────────────────────
                 if (o.IncludeSettings && Directory.Exists(f.WtfPath))
@@ -259,18 +287,32 @@ namespace AddSync
                     pack.WtfZip = f.Name + "/wtf.zip";
                     pack.WtfFiles = wf; pack.WtfBytes = wb; pack.WtfStamp = ws;
 
+                    string exChars = o.ExcludeChars != null ? o.ExcludeChars.Signature(f.Name) : "";
+                    pack.CharsExcluded = exChars;
+
                     string wtfPath = Path.Combine(o.OutputDir, pack.WtfZip.Replace('/', '\\'));
                     bool sameWtf = old != null && File.Exists(wtfPath)
                         && old.WtfFiles == wf && old.WtfBytes == wb && old.WtfStamp == ws
-                        && old.GraphicsIncluded == o.IncludeGraphicsConfig;
+                        && old.GraphicsIncluded == o.IncludeGraphicsConfig
+                        && old.CharsExcluded == exChars;
 
                     if (sameWtf) report("  설정 — 바뀐 것 없음", 100);
                     else
                     {
                         string cfg = Path.Combine(f.WtfPath, "Config.wtf");
+                        Func<string, bool> skip = null;
+                        if (o.ExcludeChars != null && o.ExcludeChars.Count(f.Name) > 0)
+                        {
+                            string flavor = f.Name;
+                            Picks ex = o.ExcludeChars;
+                            skip = delegate (string rel) { return InExcludedChar(rel, flavor, ex); };
+                        }
+
                         int n = WowCore.CreateZip(f.WtfPath, wtfPath,
-                            (o.IncludeGraphicsConfig || !File.Exists(cfg)) ? null : cfg, "WTF", report);
-                        report("  설정 " + n.ToString("N0") + " 파일", 100);
+                            (o.IncludeGraphicsConfig || !File.Exists(cfg)) ? null : cfg,
+                            "WTF", report, skip);
+                        report("  설정 " + n.ToString("N0") + " 파일"
+                               + (skip != null ? " (캐릭터 " + o.ExcludeChars.Count(f.Name) + "명 제외)" : ""), 100);
                     }
                 }
 
@@ -279,6 +321,16 @@ namespace AddSync
 
             WriteManifest(now, o.OutputDir);
             report("완료 — " + Path.Combine(o.OutputDir, ManifestName), 100);
+        }
+
+        /// <summary>WTF 안 상대 경로가 '빼기로 한 캐릭터' 의 것인가</summary>
+        static bool InExcludedChar(string rel, string flavor, Picks ex)
+        {
+            // Account/계정/서버/캐릭터/... 네 칸이 되어야 캐릭터 폴더다
+            string[] p = rel.Split('/');
+            if (p.Length < 5) return false;
+            if (!p[0].Equals("Account", StringComparison.OrdinalIgnoreCase)) return false;
+            return ex.Has(flavor, p[1] + "/" + p[2] + "/" + p[3]);
         }
 
         static AddonEntry FindAddon(FlavorPack pack, string folder)
@@ -310,6 +362,7 @@ namespace AddSync
                 w.Put("wtfBytes", p.WtfBytes);
                 w.Put("wtfStamp", p.WtfStamp);
                 w.Put("graphicsIncluded", p.GraphicsIncluded);
+                if (p.CharsExcluded.Length > 0) w.Put("charsExcluded", p.CharsExcluded);
                 w.Put("folders", p.Addons.Count);
 
                 w.StartArray("addons");
@@ -377,6 +430,7 @@ namespace AddSync
                 p.WtfBytes = Json.Num(fd, "wtfBytes", 0);
                 p.WtfStamp = Json.Num(fd, "wtfStamp", 0);
                 p.GraphicsIncluded = Json.Bool(fd, "graphicsIncluded", false);
+                p.CharsExcluded = Json.Str(fd, "charsExcluded", "");
                 p.LegacyAddOnsZip = Json.Str(fd, "addOnsZip", "");   // schema 1
                 p.LegacyFolders = (int)Json.Num(fd, "folders", 0);
 
@@ -660,6 +714,64 @@ namespace AddSync
                     !ids.Contains(parts[1]))
                     ids.Add(parts[1]);
             }
+        }
+
+        // ── 캐릭터 ──────────────────────────────────────────────
+        /// <summary>WTF 안의 캐릭터들. "계정/서버/캐릭터" 꼴로 돌려준다.</summary>
+        public static List<string> CharactersOnDisk(string wtfPath)
+        {
+            List<string> list = new List<string>();
+            string acc = Path.Combine(wtfPath ?? "", "Account");
+            if (!Directory.Exists(acc)) return list;
+
+            foreach (string a in Directory.GetDirectories(acc))
+                foreach (string r in Directory.GetDirectories(a))
+                    foreach (string c in Directory.GetDirectories(r))
+                        list.Add(Path.GetFileName(a) + "/" + Path.GetFileName(r)
+                                 + "/" + Path.GetFileName(c));
+
+            list.Sort(StringComparer.OrdinalIgnoreCase);
+            return list;
+        }
+
+        /// <summary>캐릭터 폴더가 쓰는 용량</summary>
+        public static long CharacterSize(string wtfPath, string rel)
+        {
+            try
+            {
+                return WowCore.DirectorySize(Path.Combine(
+                    Path.Combine(wtfPath, "Account"), rel.Replace('/', '\\')));
+            }
+            catch { return 0; }
+        }
+
+        // ── 작업 폴더 정리 ──────────────────────────────────────
+        /// <summary>
+        /// 지금 꾸러미가 쓰지 않는 파일들. 내보내다 중간에 멈추면
+        /// 만들어 둔 zip 만 남고 manifest 에는 안 적히므로 이런 것이 생긴다.
+        /// </summary>
+        public static List<string> Orphans(string exportDir, out long bytes)
+        {
+            bytes = 0;
+            List<string> list = new List<string>();
+            if (!Directory.Exists(exportDir)) return list;
+
+            HashSet<string> keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (string rel in BundleFiles(exportDir))
+                    keep.Add(Path.GetFullPath(Path.Combine(exportDir, rel.Replace('/', '\\'))));
+            }
+            catch { return list; }      // manifest 를 못 읽으면 아무것도 건드리지 않는다
+
+            foreach (string f in Directory.GetFiles(exportDir, "*", SearchOption.AllDirectories))
+            {
+                if (keep.Contains(Path.GetFullPath(f))) continue;
+                list.Add(f);
+                try { bytes += new FileInfo(f).Length; }
+                catch { }
+            }
+            return list;
         }
 
         public static List<string> AccountsOnDisk(string wtfPath)
